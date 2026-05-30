@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Closest Plane</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="hero">
+        <p class="eyebrow">OpenSky live aircraft finder</p>
+        <h1>Closest plane to you</h1>
+        <p class="lede">Find the nearest airborne aircraft, then build a canonical AircraftSnapshot with identity, confidence, cache, live track, and route context.</p>
+        <div class="controls">
+          <button id="findPlane">Find closest plane</button>
+          <label>Radius <input id="radius" type="number" min="25" max="500" value="180" /> km</label>
+        </div>
+        <p id="status" class="status">Ready.</p>
+      </section>
+
+      <section id="card" class="card hidden">
+        <div class="topline">
+          <div>
+            <p class="label">Flight / callsign</p>
+            <h2 id="flight">Unknown</h2>
+          </div>
+          <div class="distance"><span id="distance">-</span><small>km away</small></div>
+        </div>
+
+        <div class="grid">
+          <div><span>Airline guess</span><strong id="airline">-</strong></div>
+          <div><span>Live departure</span><strong id="departure">Unknown</strong></div>
+          <div><span>Live destination</span><strong id="destination">Unknown</strong></div>
+          <div><span>Historical route context</span><strong id="historyRoute">-</strong></div>
+          <div><span>Altitude</span><strong id="altitude">-</strong></div>
+          <div><span>Speed</span><strong id="speed">-</strong></div>
+          <div><span>Heading</span><strong id="heading">-</strong></div>
+          <div><span>Vertical rate</span><strong id="verticalRate">-</strong></div>
+          <div><span>ICAO24</span><strong id="icao24">-</strong></div>
+          <div><span>Origin country</span><strong id="country">-</strong></div>
+          <div><span>Aircraft category</span><strong id="category">-</strong></div>
+          <div><span>Position source</span><strong id="positionSource">-</strong></div>
+          <div><span>Squawk</span><strong id="squawk">-</strong></div>
+          <div><span>Last contact</span><strong id="lastContact">-</strong></div>
+        </div>
+
+        <div class="trackBox">
+          <h3>Live track</h3>
+          <p id="trackSummary">-</p>
+          <ol id="waypoints"></ol>
+        </div>
+
+        <div class="trackBox"><h3>AircraftSnapshot JSON</h3><pre id="snapshotJson"></pre></div>
+
+        <p id="fineprint" class="fineprint"></p>
+      </section>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>
