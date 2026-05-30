@@ -8,6 +8,8 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const OPENSKY_API = 'https://opensky-network.org/api';
 const OPENSKY_TOKEN_URL = 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token';
+const ADSBDB_API = 'https://api.adsbdb.com/v0';
+const ADSBDB_ENABLED = process.env.ADSBDB_ENABLED !== 'false';
 const CACHE_DIR = process.env.CACHE_DIR || path.join(process.cwd(), '.cache');
 
 app.use(cors());
@@ -20,7 +22,11 @@ const memoryCache = new Map();
 const toRad = (deg) => (deg * Math.PI) / 180;
 const seconds = () => Math.floor(Date.now() / 1000);
 const nowIso = () => new Date().toISOString();
-const clean = (value) => (value == null || value === '' ? null : value);
+const clean = (value) => {
+  if (value == null) return null;
+  const cleaned = String(value).trim();
+  return cleaned === '' ? null : cleaned;
+};
 
 const AIRLINES = {
   SAS: { name: 'Scandinavian Airlines', iata: 'SK' },
@@ -40,9 +46,11 @@ const AIRLINES = {
   UAL: { name: 'United Airlines', iata: 'UA' },
   CFG: { name: 'Condor', iata: 'DE' },
   WZZ: { name: 'Wizz Air', iata: 'W6' },
+  WUK: { name: 'Wizz Air UK', iata: 'W9' },
   FIN: { name: 'Finnair', iata: 'AY' },
   IBE: { name: 'Iberia', iata: 'IB' },
   VLG: { name: 'Vueling', iata: 'VY' },
+  EXS: { name: 'Jet2.com', iata: 'LS' },
   TAP: { name: 'TAP Air Portugal', iata: 'TP' },
   NAX: { name: 'Norwegian Air Shuttle', iata: 'DY' },
   NSZ: { name: 'Norwegian Air Sweden', iata: 'D8' },
@@ -55,6 +63,7 @@ const AIRLINES = {
   LOT: { name: 'LOT Polish Airlines', iata: 'LO' },
   EIN: { name: 'Aer Lingus', iata: 'EI' },
   ICE: { name: 'Icelandair', iata: 'FI' },
+  BFD: { name: 'Bertelsmann "Media Jet"', iata: null },
   UAE: { name: 'Emirates', iata: 'EK' }
 };
 
@@ -147,6 +156,30 @@ async function safeOpenSkyFetch(pathName, params = {}) {
   catch (error) { return { ok: false, data: null, error: error.message, detail: error.detail || null }; }
 }
 
+async function providerFetchJson(url, timeoutMs = 2500) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`Provider request failed: ${response.status}`);
+    return response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function safeProviderFetchJson(url, cacheKey, ttlMs) {
+  const cached = getMemory(cacheKey);
+  if (cached) return cached;
+  try {
+    const data = await providerFetchJson(url);
+    return setMemory(cacheKey, { ok: true, data, error: null }, ttlMs);
+  } catch (error) {
+    return setMemory(cacheKey, { ok: false, data: null, error: error.message }, Math.min(ttlMs, 15 * 60_000));
+  }
+}
+
 function parseOpenSkyState(row, userLocation) {
   const [icao24, callsign, originCountry, timePosition, lastContact, longitude, latitude, baroAltitude, onGround, velocity, trueTrack, verticalRate, sensors, geoAltitude, squawk, spi, positionSourceId, categoryId] = row;
   if (latitude == null || longitude == null || onGround) return null;
@@ -190,9 +223,22 @@ function parseOpenSkyState(row, userLocation) {
     registration: null,
     aircraftType: null,
     aircraftModel: null,
+    registeredOwner: null,
+    aircraftPhotoUrl: null,
+    marketedFlightNumber: null,
+    operatingFlightNumber: null,
+    departureAirport: null,
     departure: null,
+    destinationAirport: null,
     destination: null,
     eta: null,
+    scheduledDepartureIso: null,
+    actualDepartureIso: null,
+    scheduledArrivalIso: null,
+    estimatedArrivalIso: null,
+    elapsedFlightTimeMinutes: null,
+    remainingFlightTimeMinutes: null,
+    totalFlightTimeMinutes: null,
     confidence: { identity: identity.airline ? 0.88 : identity.callsign ? 0.55 : 0, aircraft: 0, route: 0, position: 0.95 },
     sources: ['opensky.states']
   };
@@ -236,31 +282,230 @@ async function fetchHistoricalFlights(icao24) {
   return setMemory(cacheKey, { available: true, flights, source: 'opensky.flights.aircraft' }, 6 * 60 * 60_000);
 }
 
+async function fetchAdsbDb(icao24, callsign) {
+  if (!ADSBDB_ENABLED) return { available: false, disabled: true, source: 'adsbdb' };
+  const modeS = clean(icao24)?.toUpperCase();
+  const normalizedCallsign = clean(callsign)?.toUpperCase();
+  if (!modeS) return { available: false, source: 'adsbdb' };
+
+  const pathName = normalizedCallsign
+    ? `/aircraft/${encodeURIComponent(modeS)}?callsign=${encodeURIComponent(normalizedCallsign)}`
+    : `/aircraft/${encodeURIComponent(modeS)}`;
+  const result = await safeProviderFetchJson(`${ADSBDB_API}${pathName}`, `adsbdb:${modeS}:${normalizedCallsign || '-'}`, 24 * 60 * 60_000);
+
+  if (!result.ok || !result.data?.response) {
+    return { available: false, error: result.error || null, source: 'adsbdb' };
+  }
+
+  return { available: true, source: 'adsbdb', ...result.data.response };
+}
+
+function normalizeAirport(airport) {
+  if (!airport) return null;
+  return {
+    icao: clean(airport.icao_code),
+    iata: clean(airport.iata_code),
+    name: clean(airport.name),
+    municipality: clean(airport.municipality),
+    country: clean(airport.country_name),
+    latitude: airport.latitude ?? null,
+    longitude: airport.longitude ?? null
+  };
+}
+
+function displayAirport(airport) {
+  if (!airport) return null;
+  const code = airport.iata || airport.icao;
+  return [code, airport.name].filter(Boolean).join(' - ') || null;
+}
+
+function normalizeCachedAirport(airport, fallbackLabel) {
+  if (!airport) return null;
+  if (typeof airport === 'string') return { icao: clean(airport), iata: null, name: clean(fallbackLabel), municipality: null, country: null, latitude: null, longitude: null };
+  return {
+    icao: clean(airport.icao),
+    iata: clean(airport.iata),
+    name: clean(airport.name) || clean(fallbackLabel),
+    municipality: clean(airport.municipality),
+    country: clean(airport.country),
+    latitude: airport.latitude ?? null,
+    longitude: airport.longitude ?? null
+  };
+}
+
+async function enrichFromAdsbDb(snapshot) {
+  const data = await fetchAdsbDb(snapshot.icao24, snapshot.callsign);
+  snapshot.providerEnrichment = data;
+
+  const aircraft = data.aircraft;
+  if (aircraft) {
+    snapshot.registration = snapshot.registration || clean(aircraft.registration);
+    snapshot.aircraftType = snapshot.aircraftType || clean(aircraft.icao_type);
+    snapshot.aircraftModel = snapshot.aircraftModel || clean([aircraft.manufacturer, aircraft.type].filter(Boolean).join(' '));
+    snapshot.registeredOwner = snapshot.registeredOwner || clean(aircraft.registered_owner);
+    snapshot.aircraftPhotoUrl = snapshot.aircraftPhotoUrl || clean(aircraft.url_photo);
+    snapshot.confidence.aircraft = Math.max(snapshot.confidence.aircraft, 0.85);
+    snapshot.sources.push('adsbdb.aircraft');
+  }
+
+  const routeAirline = data.flightroute?.airline || data.airline;
+  if (routeAirline) {
+    snapshot.airlineIcao = snapshot.airlineIcao || clean(routeAirline.icao);
+    snapshot.airlineIata = snapshot.airlineIata || clean(routeAirline.iata);
+    snapshot.airline = snapshot.airline || clean(routeAirline.name);
+    snapshot.confidence.identity = Math.max(snapshot.confidence.identity, 0.82);
+  }
+
+  const routeOrigin = data.origin || data.flightroute?.origin;
+  const routeDestination = data.destination || data.flightroute?.destination;
+  if (routeOrigin || routeDestination) {
+    const origin = normalizeAirport(routeOrigin);
+    const destination = normalizeAirport(routeDestination);
+    snapshot.departureAirport = snapshot.departureAirport || origin;
+    snapshot.destinationAirport = snapshot.destinationAirport || destination;
+    snapshot.departure = snapshot.departure || displayAirport(origin);
+    snapshot.destination = snapshot.destination || displayAirport(destination);
+    snapshot.confidence.route = Math.max(snapshot.confidence.route, 0.72);
+    snapshot.sources.push('adsbdb.callsign');
+  }
+
+  return snapshot;
+}
+
 async function enrichAircraftIdentity(snapshot) {
   const aircraftCache = await readJsonCache('aircraft-cache.json');
   const cached = aircraftCache[snapshot.icao24];
   if (cached) {
-    snapshot.registration = cached.registration || null;
-    snapshot.aircraftType = cached.aircraftType || null;
-    snapshot.aircraftModel = cached.aircraftModel || null;
-    snapshot.confidence.aircraft = cached.confidence ?? 0.8;
+    snapshot.registration = cached.registration || snapshot.registration || null;
+    snapshot.aircraftType = cached.aircraftType || snapshot.aircraftType || null;
+    snapshot.aircraftModel = cached.aircraftModel || snapshot.aircraftModel || null;
+    snapshot.registeredOwner = cached.registeredOwner || snapshot.registeredOwner || null;
+    snapshot.aircraftPhotoUrl = cached.aircraftPhotoUrl || snapshot.aircraftPhotoUrl || null;
+    snapshot.confidence.aircraft = Math.max(snapshot.confidence.aircraft, cached.confidence ?? 0.8);
     snapshot.sources.push('local.aircraft-cache');
   }
   return snapshot;
 }
 
+function flightCacheIdentifiers(snapshot) {
+  const identifiers = [...new Set([snapshot.flightNumber, snapshot.callsign].filter(Boolean))];
+  return identifiers;
+}
+
+function routeCacheKeys(snapshot) {
+  const identifiers = flightCacheIdentifiers(snapshot);
+  if (identifiers.length === 0) return [];
+  const dates = new Set([
+    new Date().toISOString().slice(0, 10),
+    snapshot.timePositionIso?.slice(0, 10),
+    snapshot.lastContactIso?.slice(0, 10)
+  ].filter(Boolean));
+  return identifiers.flatMap((identifier) => [
+    ...[...dates].map((date) => `${identifier}-${date}`),
+    identifier
+  ]);
+}
+
+function findHistoricalFlightCacheHit(snapshot, flightCache) {
+  const identifiers = flightCacheIdentifiers(snapshot);
+  if (identifiers.length === 0) return null;
+  const currentDates = new Set([
+    new Date().toISOString().slice(0, 10),
+    snapshot.timePositionIso?.slice(0, 10),
+    snapshot.lastContactIso?.slice(0, 10)
+  ].filter(Boolean));
+  const snapshotDate = snapshot.timePositionIso?.slice(0, 10) || new Date().toISOString().slice(0, 10);
+  const candidates = [];
+
+  for (const [key, hit] of Object.entries(flightCache)) {
+    for (const identifier of identifiers) {
+      const prefix = `${identifier}-`;
+      if (!key.startsWith(prefix)) continue;
+      const date = key.slice(prefix.length);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      if (currentDates.has(date) || date > snapshotDate) continue;
+      candidates.push({ key, hit, date });
+    }
+  }
+
+  candidates.sort((a, b) => b.date.localeCompare(a.date));
+  return candidates[0] || null;
+}
+
+function applyFlightCacheHit(snapshot, hit) {
+  const departureAirport = normalizeCachedAirport(hit.departureAirport, hit.departure);
+  const destinationAirport = normalizeCachedAirport(hit.destinationAirport, hit.destination);
+
+  snapshot.departureAirport = departureAirport || snapshot.departureAirport || null;
+  snapshot.destinationAirport = destinationAirport || snapshot.destinationAirport || null;
+  snapshot.departure = clean(hit.departure) || displayAirport(departureAirport) || snapshot.departure || null;
+  snapshot.destination = clean(hit.destination) || displayAirport(destinationAirport) || snapshot.destination || null;
+  snapshot.eta = clean(hit.eta) || snapshot.eta || null;
+  snapshot.scheduledDepartureIso = clean(hit.scheduledDepartureIso) || snapshot.scheduledDepartureIso || null;
+  snapshot.actualDepartureIso = clean(hit.actualDepartureIso) || snapshot.actualDepartureIso || null;
+  snapshot.scheduledArrivalIso = clean(hit.scheduledArrivalIso) || snapshot.scheduledArrivalIso || null;
+  snapshot.estimatedArrivalIso = clean(hit.estimatedArrivalIso) || snapshot.estimatedArrivalIso || snapshot.eta || null;
+  snapshot.elapsedFlightTimeMinutes = hit.elapsedFlightTimeMinutes ?? snapshot.elapsedFlightTimeMinutes ?? null;
+  snapshot.remainingFlightTimeMinutes = hit.remainingFlightTimeMinutes ?? snapshot.remainingFlightTimeMinutes ?? null;
+  snapshot.totalFlightTimeMinutes = hit.totalFlightTimeMinutes ?? snapshot.totalFlightTimeMinutes ?? null;
+
+  snapshot.airline = clean(hit.airline) || snapshot.airline || null;
+  snapshot.airlineIcao = clean(hit.airlineIcao) || snapshot.airlineIcao || null;
+  snapshot.airlineIata = clean(hit.airlineIata) || snapshot.airlineIata || null;
+  snapshot.registration = clean(hit.registration) || snapshot.registration || null;
+  snapshot.aircraftType = clean(hit.aircraftType) || snapshot.aircraftType || null;
+  snapshot.aircraftModel = clean(hit.aircraftModel) || snapshot.aircraftModel || null;
+  snapshot.registeredOwner = clean(hit.registeredOwner) || snapshot.registeredOwner || null;
+  snapshot.marketedFlightNumber = clean(hit.marketedFlightNumber) || snapshot.marketedFlightNumber || null;
+  snapshot.operatingFlightNumber = clean(hit.operatingFlightNumber) || snapshot.operatingFlightNumber || null;
+
+  if (hit.airline || hit.airlineIcao || hit.airlineIata) snapshot.confidence.identity = Math.max(snapshot.confidence.identity, hit.identityConfidence ?? hit.confidence ?? 0.9);
+  if (hit.aircraftType || hit.aircraftModel) snapshot.confidence.aircraft = Math.max(snapshot.confidence.aircraft, hit.aircraftConfidence ?? hit.confidence ?? 0.9);
+  if (snapshot.departure || snapshot.destination) snapshot.confidence.route = Math.max(snapshot.confidence.route, hit.routeConfidence ?? hit.confidence ?? 0.9);
+
+  snapshot.sources.push(hit.source ? `local.flight-cache:${hit.source}` : 'local.flight-cache');
+  return snapshot;
+}
+
+function applyHistoricalFlightCacheHit(snapshot, match) {
+  const { hit, date } = match;
+  const departureAirport = normalizeCachedAirport(hit.departureAirport, hit.departure);
+  const destinationAirport = normalizeCachedAirport(hit.destinationAirport, hit.destination);
+  snapshot.historicalRoute = {
+    departure: clean(hit.departure) || displayAirport(departureAirport),
+    destination: clean(hit.destination) || displayAirport(destinationAirport),
+    departureAirport,
+    destinationAirport,
+    firstSeenIso: hit.firstSeenIso || `${date}T00:00:00.000Z`,
+    lastSeenIso: hit.lastSeenIso || null,
+    aircraftType: clean(hit.aircraftType),
+    aircraftModel: clean(hit.aircraftModel),
+    airline: clean(hit.airline),
+    marketedFlightNumber: clean(hit.marketedFlightNumber),
+    operatingFlightNumber: clean(hit.operatingFlightNumber),
+    scheduledDepartureIso: clean(hit.scheduledDepartureIso),
+    actualDepartureIso: clean(hit.actualDepartureIso),
+    scheduledArrivalIso: clean(hit.scheduledArrivalIso),
+    estimatedArrivalIso: clean(hit.estimatedArrivalIso) || clean(hit.eta),
+    elapsedFlightTimeMinutes: hit.elapsedFlightTimeMinutes ?? null,
+    totalFlightTimeMinutes: hit.totalFlightTimeMinutes ?? null,
+    source: clean(hit.source) || 'manual',
+    note: 'Historical route cache entry; not treated as the current live route.'
+  };
+  snapshot.confidence.route = Math.max(snapshot.confidence.route, hit.historicalConfidence ?? 0.25);
+  snapshot.sources.push(hit.source ? `local.flight-cache:${hit.source}:historical` : 'local.flight-cache:historical');
+  return snapshot;
+}
+
 async function enrichRoute(snapshot, historicalFlights) {
   const flightCache = await readJsonCache('flight-cache.json');
-  const today = new Date().toISOString().slice(0, 10);
-  const key = snapshot.flightNumber ? `${snapshot.flightNumber}-${today}` : null;
-  if (key && flightCache[key]) {
-    const hit = flightCache[key];
-    snapshot.departure = hit.departure || null;
-    snapshot.destination = hit.destination || null;
-    snapshot.eta = hit.eta || null;
-    snapshot.confidence.route = hit.confidence ?? 0.9;
-    snapshot.sources.push('local.flight-cache');
-    return snapshot;
+  const key = routeCacheKeys(snapshot).find((candidate) => flightCache[candidate]);
+  if (key) {
+    return applyFlightCacheHit(snapshot, flightCache[key]);
+  }
+  const historicalCacheHit = findHistoricalFlightCacheHit(snapshot, flightCache);
+  if (historicalCacheHit) {
+    snapshot = applyHistoricalFlightCacheHit(snapshot, historicalCacheHit);
   }
   const best = historicalFlights?.flights?.find((f) => f.departureAirport && f.arrivalAirport);
   if (best) {
@@ -281,21 +526,43 @@ function interestingScore(plane) {
   return Number(score.toFixed(2));
 }
 
+function minutesUntil(iso) {
+  if (!iso) return null;
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) return null;
+  return Math.max(0, Math.round((time - Date.now()) / 60_000));
+}
+
 async function buildSnapshot(raw, options = {}) {
   const [track, history] = await Promise.all([
     options.track === false ? Promise.resolve({ available: false, waypoints: [] }) : fetchLiveTrack(raw.icao24),
     options.history === false ? Promise.resolve({ available: false, flights: [] }) : fetchHistoricalFlights(raw.icao24)
   ]);
   let snapshot = { ...raw, liveTrack: track, historicalFlights: history };
+  snapshot = await enrichFromAdsbDb(snapshot);
   snapshot = await enrichAircraftIdentity(snapshot);
   snapshot = await enrichRoute(snapshot, history);
+  snapshot.estimatedArrivalIso = snapshot.estimatedArrivalIso || snapshot.eta;
+  snapshot.remainingFlightTimeMinutes = minutesUntil(snapshot.estimatedArrivalIso) ?? snapshot.remainingFlightTimeMinutes;
   snapshot.itinerary = {
     flightNumber: snapshot.flightNumber || snapshot.callsign,
     airline: snapshot.airline,
+    marketedFlightNumber: snapshot.marketedFlightNumber,
+    operatingFlightNumber: snapshot.operatingFlightNumber,
     departure: snapshot.departure,
     destination: snapshot.destination,
+    departureAirport: snapshot.departureAirport,
+    destinationAirport: snapshot.destinationAirport,
+    scheduledDepartureIso: snapshot.scheduledDepartureIso,
+    actualDepartureIso: snapshot.actualDepartureIso,
+    scheduledArrivalIso: snapshot.scheduledArrivalIso,
+    estimatedArrivalIso: snapshot.estimatedArrivalIso,
+    elapsedFlightTimeMinutes: snapshot.elapsedFlightTimeMinutes,
+    remainingFlightTimeMinutes: snapshot.remainingFlightTimeMinutes,
+    totalFlightTimeMinutes: snapshot.totalFlightTimeMinutes,
     historicalDeparture: snapshot.historicalRoute?.departure || null,
     historicalDestination: snapshot.historicalRoute?.destination || null,
+    historicalRoute: snapshot.historicalRoute || null,
     confidence: snapshot.confidence.route,
     note: snapshot.departure && snapshot.destination ? 'Route came from enrichment cache/provider.' : 'Live OpenSky data does not reliably include departure/destination. Showing historical context when available.'
   };
@@ -319,7 +586,7 @@ async function getNearbySnapshots(req) {
 app.get('/api/nearby-aircraft', async (req, res) => {
   try {
     const { snapshots, raw, radiusKm } = await getNearbySnapshots(req);
-    res.json({ aircraft: snapshots, count: raw.length, returned: snapshots.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET) });
+    res.json({ aircraft: snapshots, count: raw.length, returned: snapshots.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED } });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
@@ -327,7 +594,7 @@ app.get('/api/closest-plane', async (req, res) => {
   try {
     const { snapshots, raw, radiusKm } = await getNearbySnapshots({ ...req, query: { ...req.query, limit: req.query.limit || 10 } });
     const closest = snapshots[0] || null;
-    res.json({ closest, nearby: raw.slice(0, 10), count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET) });
+    res.json({ closest, nearby: raw.slice(0, 10), count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED } });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
@@ -352,7 +619,17 @@ app.post('/api/cache/aircraft/:icao24', express.json(), async (req, res) => {
   try {
     const icao24 = req.params.icao24.toLowerCase();
     const cache = await readJsonCache('aircraft-cache.json');
-    cache[icao24] = { registration: clean(req.body.registration), aircraftType: clean(req.body.aircraftType), aircraftModel: clean(req.body.aircraftModel), confidence: Number(req.body.confidence ?? 0.95), updatedAt: nowIso() };
+    cache[icao24] = {
+      registration: clean(req.body.registration),
+      aircraftType: clean(req.body.aircraftType),
+      aircraftModel: clean(req.body.aircraftModel),
+      registeredOwner: clean(req.body.registeredOwner),
+      aircraftPhotoUrl: clean(req.body.aircraftPhotoUrl),
+      marketedFlightNumber: clean(req.body.marketedFlightNumber),
+      operatingFlightNumber: clean(req.body.operatingFlightNumber),
+      confidence: Number(req.body.confidence ?? 0.95),
+      updatedAt: nowIso()
+    };
     await writeJsonCache('aircraft-cache.json', cache);
     res.json({ ok: true, icao24, aircraft: cache[icao24] });
   } catch (error) { res.status(500).json({ error: error.message }); }
@@ -364,7 +641,35 @@ app.post('/api/cache/flight', express.json(), async (req, res) => {
     const date = req.body.date || new Date().toISOString().slice(0, 10);
     const key = `${String(req.body.flightNumber).toUpperCase()}-${date}`;
     const cache = await readJsonCache('flight-cache.json');
-    cache[key] = { departure: clean(req.body.departure), destination: clean(req.body.destination), eta: clean(req.body.eta), confidence: Number(req.body.confidence ?? 0.95), source: clean(req.body.source) || 'manual', updatedAt: nowIso() };
+    cache[key] = {
+      departure: clean(req.body.departure),
+      destination: clean(req.body.destination),
+      departureAirport: req.body.departureAirport || null,
+      destinationAirport: req.body.destinationAirport || null,
+      eta: clean(req.body.eta),
+      scheduledDepartureIso: clean(req.body.scheduledDepartureIso),
+      actualDepartureIso: clean(req.body.actualDepartureIso),
+      scheduledArrivalIso: clean(req.body.scheduledArrivalIso),
+      estimatedArrivalIso: clean(req.body.estimatedArrivalIso),
+      elapsedFlightTimeMinutes: req.body.elapsedFlightTimeMinutes == null ? null : Number(req.body.elapsedFlightTimeMinutes),
+      remainingFlightTimeMinutes: req.body.remainingFlightTimeMinutes == null ? null : Number(req.body.remainingFlightTimeMinutes),
+      totalFlightTimeMinutes: req.body.totalFlightTimeMinutes == null ? null : Number(req.body.totalFlightTimeMinutes),
+      airline: clean(req.body.airline),
+      airlineIcao: clean(req.body.airlineIcao),
+      airlineIata: clean(req.body.airlineIata),
+      registration: clean(req.body.registration),
+      aircraftType: clean(req.body.aircraftType),
+      aircraftModel: clean(req.body.aircraftModel),
+      registeredOwner: clean(req.body.registeredOwner),
+      marketedFlightNumber: clean(req.body.marketedFlightNumber),
+      operatingFlightNumber: clean(req.body.operatingFlightNumber),
+      confidence: Number(req.body.confidence ?? 0.95),
+      identityConfidence: req.body.identityConfidence == null ? null : Number(req.body.identityConfidence),
+      aircraftConfidence: req.body.aircraftConfidence == null ? null : Number(req.body.aircraftConfidence),
+      routeConfidence: req.body.routeConfidence == null ? null : Number(req.body.routeConfidence),
+      source: clean(req.body.source) || 'manual',
+      updatedAt: nowIso()
+    };
     await writeJsonCache('flight-cache.json', cache);
     res.json({ ok: true, key, flight: cache[key] });
   } catch (error) { res.status(500).json({ error: error.message }); }

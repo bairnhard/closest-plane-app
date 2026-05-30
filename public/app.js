@@ -46,6 +46,20 @@ function fmtTime(iso) {
   return iso ? new Date(iso).toLocaleString() : '-';
 }
 
+function fmtDuration(minutes) {
+  if (minutes == null || Number.isNaN(Number(minutes))) return null;
+  const total = Math.max(0, Math.round(Number(minutes)));
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  return hours ? `${hours}h ${String(mins).padStart(2, '0')}m` : `${mins}m`;
+}
+
+function fmtAirport(airport, fallback) {
+  if (!airport) return fallback || 'Unknown';
+  const code = airport.iata || airport.icao;
+  return [code, airport.name].filter(Boolean).join(' - ') || fallback || 'Unknown';
+}
+
 function renderPlane(plane, meta) {
   const itinerary = plane.itinerary || {};
   const track = plane.liveTrack || {};
@@ -55,12 +69,26 @@ function renderPlane(plane, meta) {
   $('card').classList.remove('hidden');
   $('flight').textContent = plane.flightNumber || itinerary.flightNumber || plane.callsign || 'Unknown';
   $('distance').textContent = plane.distanceKm;
-  $('departure').textContent = itinerary.departure || 'Unknown';
-  $('destination').textContent = itinerary.destination || 'Unknown';
+  $('departure').textContent = fmtAirport(itinerary.departureAirport, itinerary.departure);
+  $('destination').textContent = fmtAirport(itinerary.destinationAirport, itinerary.destination);
+  $('departureTime').textContent = `${fmtTime(itinerary.actualDepartureIso || plane.actualDepartureIso)}${itinerary.scheduledDepartureIso || plane.scheduledDepartureIso ? ` (sched ${fmtTime(itinerary.scheduledDepartureIso || plane.scheduledDepartureIso)})` : ''}`;
+  $('arrivalTime').textContent = `${fmtTime(itinerary.estimatedArrivalIso || plane.estimatedArrivalIso || plane.eta)}${itinerary.scheduledArrivalIso || plane.scheduledArrivalIso ? ` (sched ${fmtTime(itinerary.scheduledArrivalIso || plane.scheduledArrivalIso)})` : ''}`;
+  $('flightTime').textContent = [
+    fmtDuration(itinerary.remainingFlightTimeMinutes ?? plane.remainingFlightTimeMinutes) ? `${fmtDuration(itinerary.remainingFlightTimeMinutes ?? plane.remainingFlightTimeMinutes)} remaining` : null,
+    fmtDuration(itinerary.elapsedFlightTimeMinutes ?? plane.elapsedFlightTimeMinutes) ? `${fmtDuration(itinerary.elapsedFlightTimeMinutes ?? plane.elapsedFlightTimeMinutes)} elapsed` : null,
+    fmtDuration(itinerary.totalFlightTimeMinutes ?? plane.totalFlightTimeMinutes) ? `${fmtDuration(itinerary.totalFlightTimeMinutes ?? plane.totalFlightTimeMinutes)} total` : null
+  ].filter(Boolean).join(' / ') || '-';
   $('historyRoute').textContent = bestHistory
     ? `${bestHistory.departureAirport || '?'} → ${bestHistory.arrivalAirport || '?'} (${fmtTime(bestHistory.firstSeenIso)})`
-    : 'None found';
+    : itinerary.historicalRoute
+      ? `${itinerary.historicalRoute.departure || '?'} → ${itinerary.historicalRoute.destination || '?'} (${fmtTime(itinerary.historicalRoute.firstSeenIso)})`
+      : 'None found';
   $('airline').textContent = plane.airline || itinerary.airline || 'Unknown';
+  $('operatedAs').textContent = itinerary.operatingFlightNumber || plane.operatingFlightNumber || '-';
+  $('registration').textContent = dash(plane.registration);
+  $('aircraftType').textContent = dash(plane.aircraftType);
+  $('aircraftModel').textContent = dash(plane.aircraftModel);
+  $('registeredOwner').textContent = dash(plane.registeredOwner);
   $('icao24').textContent = dash(plane.icao24);
   $('altitude').textContent = (plane.altitudeFt || plane.altitudeFeet) ? `${(plane.altitudeFt || plane.altitudeFeet).toLocaleString()} ft` : '-';
   $('speed').textContent = plane.speedKnots ? `${plane.speedKnots} kt / ${plane.speedKmh} km/h` : '-';
@@ -75,7 +103,7 @@ function renderPlane(plane, meta) {
   renderTrack(track);
 
   $('snapshotJson').textContent = JSON.stringify(plane, null, 2);
-  $('fineprint').textContent = `${itinerary.note || ''} Authenticated OpenSky: ${meta.authenticated ? 'yes' : 'no'}. Generated ${new Date(meta.generatedAt).toLocaleString()}.`;
+  $('fineprint').textContent = `${itinerary.note || ''} Authenticated OpenSky: ${meta.authenticated ? 'yes' : 'no'}. ADSBDB enrichment: ${meta.providers?.adsbdb ? 'yes' : 'no'}. Generated ${new Date(meta.generatedAt).toLocaleString()}.`;
 }
 
 function renderTrack(track) {

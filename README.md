@@ -16,6 +16,7 @@ A local aircraft data-collection app. The browser UI is intentionally still simp
 - Historical OpenSky route context where available
 - Memory cache for short-lived API calls
 - Local JSON caches for slow-changing aircraft identity and flight route overrides
+- ADSBDB enrichment for registration, aircraft type/model, airline, and route data when available
 - Manual cache endpoints for enrichment when you know the truth from another source
 
 ## Run
@@ -36,7 +37,10 @@ OPENSKY_CLIENT_ID=your_client_id
 OPENSKY_CLIENT_SECRET=your_client_secret
 PORT=3000
 CACHE_DIR=.cache
+ADSBDB_ENABLED=true
 ```
+
+ADSBDB enrichment is enabled by default. Set `ADSBDB_ENABLED=false` to use only OpenSky plus local manual caches.
 
 ## Key endpoints
 
@@ -54,17 +58,17 @@ Add aircraft identity:
 ```bash
 curl -X POST http://localhost:3000/api/cache/aircraft/45ab21 \
   -H 'Content-Type: application/json' \
-  -d '{"registration":"OY-JYA","aircraftType":"B738","aircraftModel":"Boeing 737-8KN","confidence":0.98}'
+  -d '{"registration":"OY-JYA","aircraftType":"B738","aircraftModel":"Boeing 737-8KN","registeredOwner":"Sunclass Airlines","confidence":0.98}'
 ```
 
-Add route for a known flight/date:
+Add route and flight-specific identity for a known flight/date:
 
 ```bash
 curl -X POST http://localhost:3000/api/cache/flight \
   -H 'Content-Type: application/json' \
-  -d '{"flightNumber":"SK790","date":"2026-05-30","departure":"OLB","destination":"CPH","confidence":0.98,"source":"manual/fr24-observed"}'
+  -d '{"flightNumber":"EXS42KH","date":"2026-05-30","departure":"LCA - Larnaca","destination":"BHX - Birmingham","departureAirport":{"iata":"LCA","icao":"LCLK","name":"Larnaca International Airport","country":"Cyprus"},"destinationAirport":{"iata":"BHX","icao":"EGBB","name":"Birmingham Airport","country":"United Kingdom"},"airline":"Jet2.com Limited (Channel Express)","airlineIcao":"EXS","airlineIata":"LS","aircraftType":"B738","aircraftModel":"Boeing 737-800","registeredOwner":"Jet2.com Limited","marketedFlightNumber":"LS1270","operatingFlightNumber":"Jet2 1270","confidence":0.96,"source":"manual/flightaware-observed"}'
 ```
 
 ## Honest data boundary
 
-OpenSky live state vectors do not reliably contain live departure/destination. v3 does not fake this. Route fields are filled only from cache/provider enrichment; otherwise the app keeps them unknown and shows historical OpenSky context separately.
+OpenSky live state vectors do not reliably contain registration, aircraft type, or live departure/destination. v3 does not fake this. These fields are filled only from ADSBDB or local cache/provider enrichment; otherwise the app keeps them unknown and shows historical OpenSky context separately.
