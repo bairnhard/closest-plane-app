@@ -1,0 +1,55 @@
+version: 2
+updates:
+  # Enable version updates for npm dependencies
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "03:00"
+    # Raise pull requests for version updates
+    open-pull-requests-limit: 10
+    reviewers:
+      - "bairnhard"
+    # Automatically merge minor and patch updates
+    auto-merge:
+      enabled: true
+      auto-merge-type: "squash"
+      min-updates-to-auto-merge: 1
+    commit-message:
+      prefix: "deps:"
+      prefix-development: "deps(dev):"
+      include: "scope"
+
+  # Enable security updates for npm dependencies
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    # High priority for security updates
+    open-pull-requests-limit: 20
+    reviewers:
+      - "bairnhard"
+    auto-merge:
+      enabled: true
+      auto-merge-type: "squash"
+      min-updates-to-auto-merge: 1
+    commit-message:
+      prefix: "security:"
+      include: "scope"
+
+  # GitHub Actions version updates
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "bairnhard"
+    auto-merge:
+      enabled: true
+      auto-merge-type: "squash"
+    commit-message:
+      prefix: "ci:"

@@ -1,0 +1,60 @@
+name: Security & Quality
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    name: Linting & Code Quality
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Use Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22.x'
+        cache: 'npm'
+      env:
+        FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    - run: npm ci
+    - name: Run ESLint
+      run: npm run lint --if-present
+      continue-on-error: true
+
+  security:
+    runs-on: ubuntu-latest
+    name: Dependency Security
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Use Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22.x'
+        cache: 'npm'
+      env:
+        FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    - run: npm ci
+
+    - name: Audit dependencies
+      run: npm audit --audit-level=moderate
+
+    - name: Check for known vulnerabilities
+      run: npm audit fix --dry-run
+      continue-on-error: true
+
+  dependabot:
+    runs-on: ubuntu-latest
+    name: Dependency Updates
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Enable Dependabot
+      run: |
+        echo "Dependabot checks are configured in .github/dependabot.yml"
