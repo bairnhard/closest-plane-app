@@ -46,6 +46,12 @@ function fmtTime(iso) {
   return iso ? new Date(iso).toLocaleString() : '-';
 }
 
+function fmtTimeWithSched(actual, scheduled) {
+  if (actual) return scheduled ? `${fmtTime(actual)} (sched ${fmtTime(scheduled)})` : fmtTime(actual);
+  if (scheduled) return `sched ${fmtTime(scheduled)}`;
+  return '-';
+}
+
 function fmtDuration(minutes) {
   if (minutes == null || Number.isNaN(Number(minutes))) return null;
   const total = Math.max(0, Math.round(Number(minutes)));
@@ -71,8 +77,8 @@ function renderPlane(plane, meta) {
   $('distance').textContent = plane.distanceKm;
   $('departure').textContent = fmtAirport(itinerary.departureAirport, itinerary.departure);
   $('destination').textContent = fmtAirport(itinerary.destinationAirport, itinerary.destination);
-  $('departureTime').textContent = `${fmtTime(itinerary.actualDepartureIso || plane.actualDepartureIso)}${itinerary.scheduledDepartureIso || plane.scheduledDepartureIso ? ` (sched ${fmtTime(itinerary.scheduledDepartureIso || plane.scheduledDepartureIso)})` : ''}`;
-  $('arrivalTime').textContent = `${fmtTime(itinerary.estimatedArrivalIso || plane.estimatedArrivalIso || plane.eta)}${itinerary.scheduledArrivalIso || plane.scheduledArrivalIso ? ` (sched ${fmtTime(itinerary.scheduledArrivalIso || plane.scheduledArrivalIso)})` : ''}`;
+  $('departureTime').textContent = fmtTimeWithSched(itinerary.actualDepartureIso || plane.actualDepartureIso, itinerary.scheduledDepartureIso || plane.scheduledDepartureIso);
+  $('arrivalTime').textContent = fmtTimeWithSched(itinerary.estimatedArrivalIso || plane.estimatedArrivalIso || plane.eta, itinerary.scheduledArrivalIso || plane.scheduledArrivalIso);
   $('flightTime').textContent = [
     fmtDuration(itinerary.remainingFlightTimeMinutes ?? plane.remainingFlightTimeMinutes) ? `${fmtDuration(itinerary.remainingFlightTimeMinutes ?? plane.remainingFlightTimeMinutes)} remaining` : null,
     fmtDuration(itinerary.elapsedFlightTimeMinutes ?? plane.elapsedFlightTimeMinutes) ? `${fmtDuration(itinerary.elapsedFlightTimeMinutes ?? plane.elapsedFlightTimeMinutes)} elapsed` : null,
@@ -83,6 +89,7 @@ function renderPlane(plane, meta) {
     : itinerary.historicalRoute
       ? `${itinerary.historicalRoute.departure || '?'} → ${itinerary.historicalRoute.destination || '?'} (${fmtTime(itinerary.historicalRoute.firstSeenIso)})`
       : 'None found';
+  $('airlineLabel').textContent = (plane.confidence?.identity ?? 0) >= 0.8 ? 'Airline' : 'Airline (guess)';
   $('airline').textContent = plane.airline || itinerary.airline || 'Unknown';
   $('operatedAs').textContent = itinerary.operatingFlightNumber || plane.operatingFlightNumber || '-';
   $('registration').textContent = dash(plane.registration);

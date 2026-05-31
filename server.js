@@ -103,6 +103,11 @@ function normalizeCallsign(callsign) {
   const match = raw.match(/^([A-Z]{2,3})([0-9A-Z]+)$/);
   if (!match) return { callsign: raw, airlineIcao: null, flightNumber: raw, airline: null };
   const [, prefix, suffix] = match;
+  // All-letter suffix means this is likely a registration broadcast as callsign (e.g. VTASR = VT-ASR),
+  // not an airline flight number. Digits must be present for a real flight number.
+  if (/^[A-Z]+$/.test(suffix)) {
+    return { callsign: raw, airlineIcao: null, flightNumber: null, airline: null };
+  }
   // ICAO lookup first; fall back to reverse IATA lookup (some aircraft broadcast IATA-prefixed callsigns)
   let airlineIcao = prefix;
   let airline = AIRLINES[prefix] || null;
@@ -279,7 +284,7 @@ async function fetchLiveTrack(icao24) {
   const cached = getMemory(cacheKey); if (cached) return cached;
   const first = await safeOpenSkyFetch('/tracks', { icao24: icao24.toLowerCase(), time: 0 });
   const result = first.ok && first.data ? first : await safeOpenSkyFetch('/tracks/all', { icao24: icao24.toLowerCase(), time: 0 });
-  if (!result.ok || !result.data) return setMemory(cacheKey, { available: false, error: result.error, waypoints: [], source: 'opensky.tracks' }, 30_000);
+  if (!result.ok || !result.data) return setMemory(cacheKey, { available: false, error: result.error, waypoints: [], source: 'opensky.tracks' }, result.error?.includes('429') ? 10 * 60_000 : 30_000);
   const p = result.data.path || [];
   return setMemory(cacheKey, { available: true, source: 'opensky.tracks', icao24: result.data.icao24, callsign: clean(result.data.callsign || result.data.calllsign), startTime: result.data.startTime ?? null, startTimeIso: formatIso(result.data.startTime), endTime: result.data.endTime ?? null, endTimeIso: formatIso(result.data.endTime), waypointCount: p.length, firstWaypoint: parseWaypoint(p[0]), lastWaypoint: parseWaypoint(p[p.length - 1]), waypoints: p.slice(-12).map(parseWaypoint) }, 30_000);
 }
@@ -382,7 +387,8 @@ async function fetchAeroDataBox(icao24) {
     return setMemory(cacheKey, { available: true, source: 'aerodatabox', flight: active }, 5 * 60_000);
   } catch (error) {
     clearTimeout(timeout);
-    return setMemory(cacheKey, { available: false, error: error.message, source: 'aerodatabox' }, 2 * 60_000);
+    const ttl = error.message?.includes('429') ? 15 * 60_000 : 2 * 60_000;
+    return setMemory(cacheKey, { available: false, error: error.message, source: 'aerodatabox' }, ttl);
   }
 }
 
@@ -666,7 +672,18 @@ async function buildSnapshot(raw, options = {}) {
   snapshot = await enrichAircraftIdentity(snapshot);
   snapshot = await enrichRoute(snapshot, history);
   snapshot.estimatedArrivalIso = snapshot.estimatedArrivalIso || snapshot.eta;
-  snapshot.remainingFlightTimeMinutes = minutesUntil(snapshot.estimatedArrivalIso) ?? snapshot.remainingFlightTimeMinutes;
+  snapshot.remainingFlightTimeMinutes = minutesUntil(snapshot.estimatedArrivalIso ?? snapshot.scheduledArrivalIso) ?? snapshot.remainingFlightTimeMinutes;
+
+  // Derive elapsed and total from timestamps when enrichment didn't supply explicit values
+  const departedAt = snapshot.actualDepartureIso ?? snapshot.scheduledDepartureIso;
+  if (departedAt && snapshot.elapsedFlightTimeMinutes == null) {
+    const elapsed = Math.round((Date.now() - Date.parse(departedAt)) / 60_000);
+    if (elapsed > 0) snapshot.elapsedFlightTimeMinutes = elapsed;
+  }
+  if (snapshot.scheduledDepartureIso && snapshot.scheduledArrivalIso && snapshot.totalFlightTimeMinutes == null) {
+    const total = Math.round((Date.parse(snapshot.scheduledArrivalIso) - Date.parse(snapshot.scheduledDepartureIso)) / 60_000);
+    if (total > 0) snapshot.totalFlightTimeMinutes = total;
+  }
   snapshot.itinerary = {
     flightNumber: snapshot.flightNumber || snapshot.callsign,
     airline: snapshot.airline,
@@ -693,39 +710,55 @@ async function buildSnapshot(raw, options = {}) {
   return snapshot;
 }
 
-async function getNearbySnapshots(req) {
-  const lat = Number(req.query.lat); const lon = Number(req.query.lon);
+function parseLocationParams(req) {
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
   const radiusKm = Math.min(Number(req.query.radiusKm || 180), 500);
-  const limit = Math.min(Number(req.query.limit || 10), 25);
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw Object.assign(new Error('Provide numeric lat and lon query params.'), { status: 400 });
-  const data = await fetchStatesNear(lat, lon, radiusKm);
-  const userLocation = { lat, lon };
-  const raw = (data?.states || []).map((row) => parseOpenSkyState(row, userLocation)).filter(Boolean).sort((a, b) => a.distanceKm - b.distanceKm);
-  const top = raw.slice(0, limit);
-  const snapshots = await Promise.all(top.map((plane) => buildSnapshot(plane, { track: req.query.track !== 'false', history: req.query.history !== 'false' })));
-  return { snapshots, raw, radiusKm };
+  return { lat, lon, radiusKm };
 }
 
-app.get('/api/nearby-aircraft', async (req, res) => {
-  try {
-    const { snapshots, raw, radiusKm } = await getNearbySnapshots(req);
-    res.json({ aircraft: snapshots, count: raw.length, returned: snapshots.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } });
-  } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
-});
+async function fetchNearbyRaw(lat, lon, radiusKm) {
+  const data = await fetchStatesNear(lat, lon, radiusKm);
+  const userLocation = { lat, lon };
+  return (data?.states || []).map((row) => parseOpenSkyState(row, userLocation)).filter(Boolean).sort((a, b) => a.distanceKm - b.distanceKm);
+}
+
+function enrichOptions(req) {
+  return { track: req.query.track !== 'false', history: req.query.history !== 'false' };
+}
+
+function responseMeta(raw, radiusKm) {
+  return { count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } };
+}
 
 app.get('/api/closest-plane', async (req, res) => {
   try {
-    const { snapshots, raw, radiusKm } = await getNearbySnapshots({ ...req, query: { ...req.query, limit: req.query.limit || 10 } });
-    const closest = snapshots[0] || null;
-    res.json({ closest, nearby: raw.slice(0, 10), count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } });
+    const { lat, lon, radiusKm } = parseLocationParams(req);
+    const raw = await fetchNearbyRaw(lat, lon, radiusKm);
+    const closest = raw.length ? await buildSnapshot(raw[0], enrichOptions(req)) : null;
+    res.json({ closest, nearby: raw.slice(0, 10), ...responseMeta(raw, radiusKm) });
+  } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
+});
+
+app.get('/api/nearby-aircraft', async (req, res) => {
+  try {
+    const { lat, lon, radiusKm } = parseLocationParams(req);
+    const limit = Math.min(Number(req.query.limit || 10), 25);
+    const raw = await fetchNearbyRaw(lat, lon, radiusKm);
+    const snapshots = await Promise.all(raw.slice(0, limit).map((p) => buildSnapshot(p, enrichOptions(req))));
+    res.json({ aircraft: snapshots, returned: snapshots.length, ...responseMeta(raw, radiusKm) });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
 app.get('/api/interesting-aircraft', async (req, res) => {
   try {
-    const { snapshots, raw, radiusKm } = await getNearbySnapshots({ ...req, query: { ...req.query, limit: req.query.limit || 10 } });
+    const { lat, lon, radiusKm } = parseLocationParams(req);
+    const limit = Math.min(Number(req.query.limit || 10), 25);
+    const raw = await fetchNearbyRaw(lat, lon, radiusKm);
+    const snapshots = await Promise.all(raw.slice(0, limit).map((p) => buildSnapshot(p, enrichOptions(req))));
     const ranked = [...snapshots].sort((a, b) => b.interestingScore - a.interestingScore);
-    res.json({ aircraft: ranked, best: ranked[0] || null, count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso() });
+    res.json({ aircraft: ranked, best: ranked[0] || null, ...responseMeta(raw, radiusKm) });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
