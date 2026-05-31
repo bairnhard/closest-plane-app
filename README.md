@@ -2,6 +2,9 @@
 
 A local aircraft data-collection app. The browser UI is intentionally still simple; v3 focuses on the backend data pipeline.
 
+<img width="1176" height="997" alt="image" src="https://github.com/user-attachments/assets/343955f1-00da-47ed-81de-1d33e175aa08" />
+
+
 ## What v3 adds
 
 - Canonical `AircraftSnapshot` object with identity confidence scoring
