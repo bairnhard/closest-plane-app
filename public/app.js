@@ -159,7 +159,7 @@ function renderPlane(plane, meta) {
   $('speed').textContent = publicData.speedKnots ? `${publicData.speedKnots} kt / ${publicData.speedKmh} km/h` : '-';
   $('verticalRate').textContent = publicData.verticalRateFpm != null ? `${publicData.verticalRateFpm.toLocaleString()} ft/min` : '-';
   $('lastContact').textContent = fmtTime(publicData.lastContactIso || plane.lastContactIso);
-  $('heading').textContent = publicData.trueTrack != null ? Math.round(publicData.trueTrack) + '°' : '-';
+  $('heading').textContent = track.lastWaypoint?.trueTrack != null ? Math.round(track.lastWaypoint.trueTrack) + '°' : '-';
   setOptionalImage('airlineLogo', publicData.airlineLogoUrl);
   setOptionalImage('aircraftPhoto', publicData.aircraftPhotoUrl);
   renderPhotoLinks(publicData.aircraftPhotoLinks);

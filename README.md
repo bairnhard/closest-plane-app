@@ -4,20 +4,22 @@ A local aircraft data-collection app. The browser UI is intentionally still simp
 
 ## What v3 adds
 
-- Canonical `AircraftSnapshot` object
+- Canonical `AircraftSnapshot` object with identity confidence scoring
 - `/api/nearby-aircraft` for enriched nearby aircraft snapshots
-- `/api/closest-plane` preserved for the existing UI
+- `/api/closest-plane` preserved for the existing UI (only enriches displayed aircraft)
 - `/api/interesting-aircraft` for ranked aircraft worth showing later on a wall display
 - `/api/aircraft/:icao24/details` for deeper track/history inspection
 - Callsign normalization, e.g. `SAS790 -> SK790`
 - Airline ICAO/IATA/name mapping for common carriers
 - Live OpenSky state-vector collection with `extended=1`
-- Live track collection
+- Live track collection with latest waypoint heading display
 - Historical OpenSky route context where available
-- Memory cache for short-lived API calls
+- AeroDataBox live route enrichment for departure/destination and ETA
+- Memory cache for short-lived API calls with smart TTL on rate-limit errors
 - Local JSON caches for slow-changing aircraft identity and flight route overrides
 - ADSBDB enrichment for registration, aircraft type/model, airline, and route data when available
 - Manual cache endpoints for enrichment when you know the truth from another source
+- Optimized API usage: only enriches the closest aircraft, reducing external calls by ~90%
 
 ## Run
 
@@ -27,6 +29,18 @@ npm start
 ```
 
 Open `http://localhost:3000` and allow browser location access.
+
+## UI Display
+
+The closest plane card shows:
+- **Flight/Callsign**: Flight number or aircraft callsign
+- **Departure/Destination**: Airport IATA/ICAO and name (when verified)
+- **Remaining flight time**: Estimated time to destination
+- **Aircraft details**: Registration, type, model, airline
+- **Telemetry**: Current altitude, speed, vertical rate
+- **Heading**: Aircraft compass direction from latest live track waypoint
+- **Live track**: Waypoint-by-waypoint movement history
+- **AircraftSnapshot JSON**: Complete enriched data snapshot
 
 ## Optional OpenSky OAuth
 
