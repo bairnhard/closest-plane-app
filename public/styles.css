@@ -19,12 +19,21 @@ input { width: 88px; margin-left: 8px; padding: 10px; border-radius: 12px; borde
 .card { margin-top: 24px; }
 .hidden { display: none; }
 .topline { display: flex; justify-content: space-between; gap: 24px; align-items: start; border-bottom: 1px solid rgba(255,255,255,.12); padding-bottom: 22px; }
+.identity { display: grid; grid-template-columns: auto 1fr; column-gap: 14px; align-items: center; }
+.identity .label, .identity h2, .identity .airlineName { grid-column: 2; }
+.airlineLogo { grid-row: 1 / 4; width: 64px; height: 64px; border-radius: 8px; background: rgba(255,255,255,.9); object-fit: contain; padding: 6px; }
+.airlineName { margin: 4px 0 0; color: #c7d4e8; font-size: 18px; }
 .label, .grid span { color: #94a9c5; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
 h2 { font-size: 44px; margin: 2px 0; }
 .distance { text-align: right; font-size: 42px; font-weight: 900; }
 .distance small { display: block; font-size: 13px; color: #94a9c5; font-weight: 600; }
+.mediaRow { margin-top: 24px; }
+.aircraftPhoto { width: 100%; max-height: 320px; border-radius: 8px; object-fit: cover; background: rgba(0,0,0,.18); }
+.photoLinks { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; min-height: 34px; }
+.photoLinks a { color: #d9e8ff; background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.16); border-radius: 8px; padding: 8px 10px; text-decoration: none; font-size: 13px; font-weight: 700; }
+.photoLinks span { color: #94a9c5; font-size: 13px; padding: 8px 0; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-top: 24px; }
-.grid div { padding: 16px; border-radius: 18px; background: rgba(255,255,255,.07); }
+.grid div { padding: 16px; border-radius: 8px; background: rgba(255,255,255,.07); min-height: 86px; }
 .grid strong { display: block; margin-top: 8px; font-size: 17px; }
 .trackBox { margin-top: 24px; padding: 20px; background: rgba(0,0,0,.18); border-radius: 22px; }
 .trackBox h3 { margin: 0 0 8px; }

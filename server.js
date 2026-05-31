@@ -13,6 +13,9 @@ const ADSBDB_ENABLED = process.env.ADSBDB_ENABLED !== 'false';
 const AERODATABOX_API = 'https://aerodatabox.p.rapidapi.com';
 const AERODATABOX_ENABLED = Boolean(process.env.AERODATABOX_API_KEY) && process.env.AERODATABOX_ENABLED !== 'false';
 const CACHE_DIR = process.env.CACHE_DIR || path.join(process.cwd(), '.cache');
+const DEFAULT_LAT = Number(process.env.LAT);
+const DEFAULT_LON = Number(process.env.LON);
+const DEFAULT_REFRESH_MINUTES = Number(process.env.REFRESH_MINUTES || 2);
 
 app.use(cors());
 app.use(express.static('public'));
@@ -363,6 +366,58 @@ function normalizeCachedAirport(airport, fallbackLabel) {
   };
 }
 
+function referenceTimeMs(snapshot) {
+  const candidates = [snapshot.timePositionIso, snapshot.lastContactIso, snapshot.timestamp];
+  for (const candidate of candidates) {
+    const parsed = typeof candidate === 'number' ? candidate : Date.parse(candidate);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+function aeroDataBoxFlightTimes(flight) {
+  return {
+    scheduledDeparture: Date.parse(parseAeroDataBoxTime(flight.departure?.scheduledTime)),
+    actualDeparture: Date.parse(parseAeroDataBoxTime(flight.departure?.actualTime)),
+    scheduledArrival: Date.parse(parseAeroDataBoxTime(flight.arrival?.scheduledTime)),
+    estimatedArrival: Date.parse(parseAeroDataBoxTime(flight.arrival?.estimatedTime || flight.arrival?.actualTime))
+  };
+}
+
+function aeroDataBoxFlightScore(flight, referenceMs) {
+  const status = clean(flight.status);
+  const activeStatus = ['EnRoute', 'En Route', 'Departed'].includes(status);
+  const times = aeroDataBoxFlightTimes(flight);
+  const departureMs = Number.isFinite(times.actualDeparture) ? times.actualDeparture : times.scheduledDeparture;
+  const arrivalMs = Number.isFinite(times.estimatedArrival) ? times.estimatedArrival : times.scheduledArrival;
+  const oneHour = 60 * 60 * 1000;
+
+  // ICAO24 lookups can return stale schedules for the same airframe/callsign.
+  // Keep only flights whose timing could plausibly contain the live OpenSky position.
+  if (Number.isFinite(departureMs) && departureMs > referenceMs + 2 * oneHour) return null;
+  if (Number.isFinite(arrivalMs) && arrivalMs < referenceMs - 4 * oneHour) return null;
+  if (Number.isFinite(departureMs) && !Number.isFinite(arrivalMs) && departureMs < referenceMs - 18 * oneHour) return null;
+  if (!Number.isFinite(departureMs) && Number.isFinite(arrivalMs) && arrivalMs > referenceMs + 18 * oneHour) return null;
+
+  let score = activeStatus ? 1000 : 0;
+  if (Number.isFinite(departureMs) && Number.isFinite(arrivalMs) && departureMs <= referenceMs && referenceMs <= arrivalMs + oneHour) score += 500;
+  if (Number.isFinite(departureMs)) score -= Math.abs(referenceMs - departureMs) / oneHour;
+  if (Number.isFinite(arrivalMs)) score -= Math.abs(referenceMs - arrivalMs) / (2 * oneHour);
+  return score;
+}
+
+function selectAeroDataBoxFlight(flights, snapshot) {
+  const referenceMs = referenceTimeMs(snapshot);
+  return flights
+    .map((flight) => ({ flight, score: aeroDataBoxFlightScore(flight, referenceMs) }))
+    .filter((candidate) => candidate.score != null)
+    .sort((a, b) => b.score - a.score)[0]?.flight || null;
+}
+
+function isPlausibleAeroDataBoxFlight(flight, snapshot) {
+  return aeroDataBoxFlightScore(flight, referenceTimeMs(snapshot)) != null;
+}
+
 async function fetchAeroDataBox(icao24) {
   if (!AERODATABOX_ENABLED) return { available: false, disabled: true, source: 'aerodatabox' };
   const modeS = clean(icao24)?.toLowerCase();
@@ -382,9 +437,8 @@ async function fetchAeroDataBox(icao24) {
     if (!response.ok) throw new Error(`AeroDataBox ${response.status}`);
     const data = await response.json();
     const flights = Array.isArray(data) ? data : (data.flights || []);
-    const active = flights.find((f) => ['EnRoute', 'En Route', 'Departed'].includes(f.status)) || flights[0] || null;
-    if (!active) return setMemory(cacheKey, { available: false, source: 'aerodatabox' }, 5 * 60_000);
-    return setMemory(cacheKey, { available: true, source: 'aerodatabox', flight: active }, 5 * 60_000);
+    if (flights.length === 0) return setMemory(cacheKey, { available: false, source: 'aerodatabox' }, 5 * 60_000);
+    return setMemory(cacheKey, { available: true, source: 'aerodatabox', flights }, 5 * 60_000);
   } catch (error) {
     clearTimeout(timeout);
     const ttl = error.message?.includes('429') ? 15 * 60_000 : 2 * 60_000;
@@ -415,8 +469,14 @@ function parseAeroDataBoxTime(timeObj) {
 async function enrichFromAeroDataBox(snapshot) {
   const data = await fetchAeroDataBox(snapshot.icao24);
   snapshot.aeroDataBoxEnrichment = data;
-  if (!data.available || !data.flight) return snapshot;
-  const f = data.flight;
+  if (!data.available) return snapshot;
+  const cachedFlight = data.flight && isPlausibleAeroDataBoxFlight(data.flight, snapshot) ? data.flight : null;
+  const f = cachedFlight || selectAeroDataBoxFlight(data.flights || [], snapshot);
+  if (!f) {
+    snapshot.aeroDataBoxEnrichment = { ...data, available: false, rejected: 'No temporally plausible flight for current live position.' };
+    return snapshot;
+  }
+  snapshot.aeroDataBoxEnrichment = { ...data, flight: f };
 
   if (f.departure?.airport) {
     const origin = normalizeAeroDataBoxAirport(f.departure.airport);
@@ -506,8 +566,36 @@ async function enrichAircraftIdentity(snapshot) {
 }
 
 function flightCacheIdentifiers(snapshot) {
-  const identifiers = [...new Set([snapshot.flightNumber, snapshot.callsign].filter(Boolean))];
-  return identifiers;
+  const values = [snapshot.flightNumber, snapshot.callsign, snapshot.marketedFlightNumber, snapshot.operatingFlightNumber].filter(Boolean);
+  const aliases = [];
+
+  for (const value of values) {
+    const normalized = clean(value)?.replace(/[^0-9A-Z]/gi, '').toUpperCase();
+    if (!normalized) continue;
+    aliases.push(normalized);
+
+    const iataMatch = normalized.match(/^([A-Z]{2})(\d+)([A-Z])$/);
+    if (iataMatch) {
+      aliases.push(`${iataMatch[1]}${iataMatch[2]}`);
+      const airlineIcao = IATA_TO_ICAO[iataMatch[1]];
+      if (airlineIcao) {
+        aliases.push(`${airlineIcao}${iataMatch[2]}${iataMatch[3]}`);
+        aliases.push(`${airlineIcao}${iataMatch[2]}`);
+      }
+    }
+
+    const icaoMatch = normalized.match(/^([A-Z]{3})(\d+)([A-Z])$/);
+    if (icaoMatch) {
+      aliases.push(`${icaoMatch[1]}${icaoMatch[2]}`);
+      const airline = AIRLINES[icaoMatch[1]];
+      if (airline?.iata) {
+        aliases.push(`${airline.iata}${icaoMatch[2]}${icaoMatch[3]}`);
+        aliases.push(`${airline.iata}${icaoMatch[2]}`);
+      }
+    }
+  }
+
+  return [...new Set(aliases)];
 }
 
 function routeCacheKeys(snapshot) {
@@ -654,11 +742,79 @@ function interestingScore(plane) {
   return Number(score.toFixed(2));
 }
 
-function minutesUntil(iso) {
+function minutesUntil(iso, fromMs = Date.now()) {
   if (!iso) return null;
   const time = Date.parse(iso);
   if (!Number.isFinite(time)) return null;
-  return Math.max(0, Math.round((time - Date.now()) / 60_000));
+  return Math.max(0, Math.round((time - fromMs) / 60_000));
+}
+
+function formatPublicFlightNumber(flightNumber) {
+  const value = clean(flightNumber);
+  if (!value) return null;
+  const match = value.match(/^([A-Z]{2})([0-9A-Z]+)$/);
+  return match ? `${match[1]}-${match[2]}` : value;
+}
+
+function isUsableAirlineName(name) {
+  const value = clean(name);
+  return Boolean(value && !/unknown|private owner/i.test(value));
+}
+
+function airlineLogoUrl(snapshot) {
+  if (!snapshot.airlineIata || !isUsableAirlineName(snapshot.airline) || snapshot.confidence.identity < 0.8) return null;
+  return `https://images.kiwi.com/airlines/64x64/${encodeURIComponent(snapshot.airlineIata.toUpperCase())}.png`;
+}
+
+function aircraftPhotoLinks(registration) {
+  const reg = clean(registration)?.toUpperCase();
+  if (!reg) return [];
+  return [
+    { label: 'JetPhotos', url: `https://www.jetphotos.com/registration/${encodeURIComponent(reg)}` },
+    { label: 'Planespotters', url: `https://www.planespotters.net/photos/reg/${encodeURIComponent(reg)}` },
+    { label: 'AirHistory', url: `https://www.airhistory.net/registration/${encodeURIComponent(reg)}` }
+  ];
+}
+
+function hasStrictCurrentRoute(snapshot) {
+  if (!snapshot.departure || !snapshot.destination || snapshot.confidence.route < 0.9) return false;
+  return snapshot.sources.some((source) => source === 'aerodatabox' || source.startsWith('local.flight-cache'));
+}
+
+function buildPublicSnapshot(snapshot) {
+  const routeVerified = hasStrictCurrentRoute(snapshot);
+  const airlineVerified = isUsableAirlineName(snapshot.airline) && snapshot.confidence.identity >= 0.8;
+  const arrivalIso = snapshot.estimatedArrivalIso || snapshot.scheduledArrivalIso;
+  const remainingFlightTimeMinutes = routeVerified && arrivalIso ? snapshot.remainingFlightTimeMinutes : null;
+
+  return {
+    flightNumber: airlineVerified ? formatPublicFlightNumber(snapshot.marketedFlightNumber || snapshot.flightNumber) : clean(snapshot.callsign),
+    airline: airlineVerified ? snapshot.airline : null,
+    airlineLogoUrl: airlineVerified ? airlineLogoUrl(snapshot) : null,
+    departure: routeVerified ? snapshot.departure : null,
+    departureAirport: routeVerified ? snapshot.departureAirport : null,
+    destination: routeVerified ? snapshot.destination : null,
+    destinationAirport: routeVerified ? snapshot.destinationAirport : null,
+    altitudeFt: snapshot.altitudeFt ?? snapshot.altitudeFeet ?? null,
+    speedKnots: snapshot.speedKnots ?? null,
+    speedKmh: snapshot.speedKmh ?? null,
+    verticalRateFpm: snapshot.verticalRateFpm ?? null,
+    remainingFlightTimeMinutes,
+    aircraftPhotoUrl: clean(snapshot.aircraftPhotoUrl),
+    aircraftPhotoLinks: aircraftPhotoLinks(snapshot.registration),
+    registration: clean(snapshot.registration),
+    aircraftType: clean(snapshot.aircraftType),
+    aircraftModel: clean(snapshot.aircraftModel),
+    lastContactIso: snapshot.lastContactIso,
+    verified: {
+      airline: airlineVerified,
+      route: routeVerified,
+      remainingFlightTime: routeVerified && remainingFlightTimeMinutes != null,
+      telemetry: true,
+      aircraft: snapshot.confidence.aircraft >= 0.8
+    },
+    note: routeVerified ? 'Strict view: route and timing passed provider freshness checks.' : 'Strict view: route/timing hidden because no current verified source was available.'
+  };
 }
 
 async function buildSnapshot(raw, options = {}) {
@@ -672,12 +828,13 @@ async function buildSnapshot(raw, options = {}) {
   snapshot = await enrichAircraftIdentity(snapshot);
   snapshot = await enrichRoute(snapshot, history);
   snapshot.estimatedArrivalIso = snapshot.estimatedArrivalIso || snapshot.eta;
-  snapshot.remainingFlightTimeMinutes = minutesUntil(snapshot.estimatedArrivalIso ?? snapshot.scheduledArrivalIso) ?? snapshot.remainingFlightTimeMinutes;
+  const snapshotReferenceMs = referenceTimeMs(snapshot);
+  snapshot.remainingFlightTimeMinutes = minutesUntil(snapshot.estimatedArrivalIso ?? snapshot.scheduledArrivalIso, snapshotReferenceMs) ?? snapshot.remainingFlightTimeMinutes;
 
   // Derive elapsed and total from timestamps when enrichment didn't supply explicit values
   const departedAt = snapshot.actualDepartureIso ?? snapshot.scheduledDepartureIso;
   if (departedAt && snapshot.elapsedFlightTimeMinutes == null) {
-    const elapsed = Math.round((Date.now() - Date.parse(departedAt)) / 60_000);
+    const elapsed = Math.round((snapshotReferenceMs - Date.parse(departedAt)) / 60_000);
     if (elapsed > 0) snapshot.elapsedFlightTimeMinutes = elapsed;
   }
   if (snapshot.scheduledDepartureIso && snapshot.scheduledArrivalIso && snapshot.totalFlightTimeMinutes == null) {
@@ -706,15 +863,16 @@ async function buildSnapshot(raw, options = {}) {
     confidence: snapshot.confidence.route,
     note: snapshot.departure && snapshot.destination ? 'Route came from enrichment cache/provider.' : 'Live OpenSky data does not reliably include departure/destination. Showing historical context when available.'
   };
+  snapshot.public = buildPublicSnapshot(snapshot);
   snapshot.interestingScore = interestingScore(snapshot);
   return snapshot;
 }
 
 function parseLocationParams(req) {
-  const lat = Number(req.query.lat);
-  const lon = Number(req.query.lon);
+  const lat = req.query.lat == null ? DEFAULT_LAT : Number(req.query.lat);
+  const lon = req.query.lon == null ? DEFAULT_LON : Number(req.query.lon);
   const radiusKm = Math.min(Number(req.query.radiusKm || 180), 500);
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw Object.assign(new Error('Provide numeric lat and lon query params.'), { status: 400 });
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw Object.assign(new Error('Provide numeric lat and lon query params, or set LAT and LON in .env.'), { status: 400 });
   return { lat, lon, radiusKm };
 }
 
@@ -728,8 +886,8 @@ function enrichOptions(req) {
   return { track: req.query.track !== 'false', history: req.query.history !== 'false' };
 }
 
-function responseMeta(raw, radiusKm) {
-  return { count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } };
+function responseMeta(raw, radiusKm, location) {
+  return { count: raw.length, searchedRadiusKm: radiusKm, searchLocation: location, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } };
 }
 
 app.get('/api/closest-plane', async (req, res) => {
@@ -737,7 +895,7 @@ app.get('/api/closest-plane', async (req, res) => {
     const { lat, lon, radiusKm } = parseLocationParams(req);
     const raw = await fetchNearbyRaw(lat, lon, radiusKm);
     const closest = raw.length ? await buildSnapshot(raw[0], enrichOptions(req)) : null;
-    res.json({ closest, nearby: raw.slice(0, 10), ...responseMeta(raw, radiusKm) });
+    res.json({ closest, nearby: raw.slice(0, 10), ...responseMeta(raw, radiusKm, { lat, lon }) });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
@@ -747,7 +905,7 @@ app.get('/api/nearby-aircraft', async (req, res) => {
     const limit = Math.min(Number(req.query.limit || 10), 25);
     const raw = await fetchNearbyRaw(lat, lon, radiusKm);
     const snapshots = await Promise.all(raw.slice(0, limit).map((p) => buildSnapshot(p, enrichOptions(req))));
-    res.json({ aircraft: snapshots, returned: snapshots.length, ...responseMeta(raw, radiusKm) });
+    res.json({ aircraft: snapshots, returned: snapshots.length, ...responseMeta(raw, radiusKm, { lat, lon }) });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
@@ -758,8 +916,16 @@ app.get('/api/interesting-aircraft', async (req, res) => {
     const raw = await fetchNearbyRaw(lat, lon, radiusKm);
     const snapshots = await Promise.all(raw.slice(0, limit).map((p) => buildSnapshot(p, enrichOptions(req))));
     const ranked = [...snapshots].sort((a, b) => b.interestingScore - a.interestingScore);
-    res.json({ aircraft: ranked, best: ranked[0] || null, ...responseMeta(raw, radiusKm) });
+    res.json({ aircraft: ranked, best: ranked[0] || null, ...responseMeta(raw, radiusKm, { lat, lon }) });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
+});
+
+app.get('/api/config', (req, res) => {
+  res.json({
+    location: Number.isFinite(DEFAULT_LAT) && Number.isFinite(DEFAULT_LON) ? { lat: DEFAULT_LAT, lon: DEFAULT_LON } : null,
+    defaultRadiusKm: 180,
+    defaultRefreshMinutes: Number.isFinite(DEFAULT_REFRESH_MINUTES) ? DEFAULT_REFRESH_MINUTES : 2
+  });
 });
 
 app.get('/api/aircraft/:icao24/details', async (req, res) => {
