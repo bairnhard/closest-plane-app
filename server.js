@@ -10,6 +10,8 @@ const OPENSKY_API = 'https://opensky-network.org/api';
 const OPENSKY_TOKEN_URL = 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token';
 const ADSBDB_API = 'https://api.adsbdb.com/v0';
 const ADSBDB_ENABLED = process.env.ADSBDB_ENABLED !== 'false';
+const AERODATABOX_API = 'https://aerodatabox.p.rapidapi.com';
+const AERODATABOX_ENABLED = Boolean(process.env.AERODATABOX_API_KEY) && process.env.AERODATABOX_ENABLED !== 'false';
 const CACHE_DIR = process.env.CACHE_DIR || path.join(process.cwd(), '.cache');
 
 app.use(cors());
@@ -64,8 +66,12 @@ const AIRLINES = {
   EIN: { name: 'Aer Lingus', iata: 'EI' },
   ICE: { name: 'Icelandair', iata: 'FI' },
   BFD: { name: 'Bertelsmann "Media Jet"', iata: null },
-  UAE: { name: 'Emirates', iata: 'EK' }
 };
+
+// Reverse map: IATA code → ICAO code, for airlines that broadcast IATA-prefixed callsigns
+const IATA_TO_ICAO = Object.fromEntries(
+  Object.entries(AIRLINES).filter(([, v]) => v.iata).map(([icao, v]) => [v.iata, icao])
+);
 
 const aircraftCategory = {
   0: 'No category information', 1: 'No ADS-B emitter category', 2: 'Light', 3: 'Small',
@@ -96,8 +102,14 @@ function normalizeCallsign(callsign) {
   if (!raw) return { callsign: null, airlineIcao: null, flightNumber: null, airline: null };
   const match = raw.match(/^([A-Z]{2,3})([0-9A-Z]+)$/);
   if (!match) return { callsign: raw, airlineIcao: null, flightNumber: raw, airline: null };
-  const [, airlineIcao, suffix] = match;
-  const airline = AIRLINES[airlineIcao] || null;
+  const [, prefix, suffix] = match;
+  // ICAO lookup first; fall back to reverse IATA lookup (some aircraft broadcast IATA-prefixed callsigns)
+  let airlineIcao = prefix;
+  let airline = AIRLINES[prefix] || null;
+  if (!airline && IATA_TO_ICAO[prefix]) {
+    airlineIcao = IATA_TO_ICAO[prefix];
+    airline = AIRLINES[airlineIcao];
+  }
   return {
     callsign: raw,
     airlineIcao,
@@ -274,12 +286,12 @@ async function fetchLiveTrack(icao24) {
 async function fetchHistoricalFlights(icao24) {
   const cacheKey = `history:${icao24}`;
   const cached = getMemory(cacheKey); if (cached) return cached;
-  const end = seconds() - 24 * 60 * 60;
-  const begin = end - 3 * 24 * 60 * 60;
+  const end = seconds() - 90 * 60;      // 90 min ago — gives OpenSky time to process recent flights
+  const begin = end - 22 * 60 * 60;     // 23.5h window — catches the current leg if departed >90min ago
   const result = await safeOpenSkyFetch('/flights/aircraft', { icao24: icao24.toLowerCase(), begin, end });
-  if (!result.ok || !Array.isArray(result.data) || result.data.length === 0) return setMemory(cacheKey, { available: false, flights: [], error: result.error || null, source: 'opensky.flights.aircraft' }, 6 * 60 * 60_000);
+  if (!result.ok || !Array.isArray(result.data) || result.data.length === 0) return setMemory(cacheKey, { available: false, flights: [], error: result.error || null, source: 'opensky.flights.aircraft' }, 30 * 60_000);
   const flights = result.data.slice(-10).reverse().map((flight) => ({ icao24: flight.icao24, callsign: clean(flight.callsign), departureAirport: clean(flight.estDepartureAirport), arrivalAirport: clean(flight.estArrivalAirport), firstSeen: flight.firstSeen, firstSeenIso: formatIso(flight.firstSeen), lastSeen: flight.lastSeen, lastSeenIso: formatIso(flight.lastSeen) }));
-  return setMemory(cacheKey, { available: true, flights, source: 'opensky.flights.aircraft' }, 6 * 60 * 60_000);
+  return setMemory(cacheKey, { available: true, flights, source: 'opensky.flights.aircraft' }, 30 * 60_000);
 }
 
 async function fetchAdsbDb(icao24, callsign) {
@@ -288,16 +300,29 @@ async function fetchAdsbDb(icao24, callsign) {
   const normalizedCallsign = clean(callsign)?.toUpperCase();
   if (!modeS) return { available: false, source: 'adsbdb' };
 
-  const pathName = normalizedCallsign
-    ? `/aircraft/${encodeURIComponent(modeS)}?callsign=${encodeURIComponent(normalizedCallsign)}`
-    : `/aircraft/${encodeURIComponent(modeS)}`;
-  const result = await safeProviderFetchJson(`${ADSBDB_API}${pathName}`, `adsbdb:${modeS}:${normalizedCallsign || '-'}`, 24 * 60 * 60_000);
-
-  if (!result.ok || !result.data?.response) {
-    return { available: false, error: result.error || null, source: 'adsbdb' };
+  // With callsign: returns aircraft identity + route data if ADSBDB knows the callsign
+  if (normalizedCallsign) {
+    const result = await safeProviderFetchJson(
+      `${ADSBDB_API}/aircraft/${encodeURIComponent(modeS)}?callsign=${encodeURIComponent(normalizedCallsign)}`,
+      `adsbdb:${modeS}:${normalizedCallsign}`,
+      24 * 60 * 60_000
+    );
+    if (result.ok && result.data?.response) {
+      return { available: true, source: 'adsbdb', ...result.data.response };
+    }
   }
 
-  return { available: true, source: 'adsbdb', ...result.data.response };
+  // Fallback: ICAO24 only — always returns aircraft identity even when the callsign is unknown
+  const result = await safeProviderFetchJson(
+    `${ADSBDB_API}/aircraft/${encodeURIComponent(modeS)}`,
+    `adsbdb:${modeS}:-`,
+    24 * 60 * 60_000
+  );
+  if (result.ok && result.data?.response) {
+    return { available: true, source: 'adsbdb', ...result.data.response };
+  }
+
+  return { available: false, error: result.error || null, source: 'adsbdb' };
 }
 
 function normalizeAirport(airport) {
@@ -331,6 +356,93 @@ function normalizeCachedAirport(airport, fallbackLabel) {
     latitude: airport.latitude ?? null,
     longitude: airport.longitude ?? null
   };
+}
+
+async function fetchAeroDataBox(icao24) {
+  if (!AERODATABOX_ENABLED) return { available: false, disabled: true, source: 'aerodatabox' };
+  const modeS = clean(icao24)?.toLowerCase();
+  if (!modeS) return { available: false, source: 'aerodatabox' };
+  const cacheKey = `aerodatabox:${modeS}`;
+  const cached = getMemory(cacheKey);
+  if (cached) return cached;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch(`${AERODATABOX_API}/flights/icao24/${encodeURIComponent(modeS)}`, {
+      signal: controller.signal,
+      headers: { 'x-rapidapi-host': 'aerodatabox.p.rapidapi.com', 'x-rapidapi-key': process.env.AERODATABOX_API_KEY }
+    });
+    clearTimeout(timeout);
+    if (response.status === 404) return setMemory(cacheKey, { available: false, source: 'aerodatabox' }, 5 * 60_000);
+    if (!response.ok) throw new Error(`AeroDataBox ${response.status}`);
+    const data = await response.json();
+    const flights = Array.isArray(data) ? data : (data.flights || []);
+    const active = flights.find((f) => ['EnRoute', 'En Route', 'Departed'].includes(f.status)) || flights[0] || null;
+    if (!active) return setMemory(cacheKey, { available: false, source: 'aerodatabox' }, 5 * 60_000);
+    return setMemory(cacheKey, { available: true, source: 'aerodatabox', flight: active }, 5 * 60_000);
+  } catch (error) {
+    clearTimeout(timeout);
+    return setMemory(cacheKey, { available: false, error: error.message, source: 'aerodatabox' }, 2 * 60_000);
+  }
+}
+
+function normalizeAeroDataBoxAirport(airport) {
+  if (!airport) return null;
+  return {
+    icao: clean(airport.icao),
+    iata: clean(airport.iata),
+    name: clean(airport.shortName || airport.name),
+    municipality: clean(airport.municipalityName),
+    country: clean(airport.countryCode),
+    latitude: airport.location?.lat ?? null,
+    longitude: airport.location?.lon ?? null
+  };
+}
+
+function parseAeroDataBoxTime(timeObj) {
+  if (!timeObj) return null;
+  const t = timeObj.utc || timeObj.local;
+  if (!t) return null;
+  try { return new Date(t).toISOString(); } catch { return null; }
+}
+
+async function enrichFromAeroDataBox(snapshot) {
+  const data = await fetchAeroDataBox(snapshot.icao24);
+  snapshot.aeroDataBoxEnrichment = data;
+  if (!data.available || !data.flight) return snapshot;
+  const f = data.flight;
+
+  if (f.departure?.airport) {
+    const origin = normalizeAeroDataBoxAirport(f.departure.airport);
+    snapshot.departureAirport = origin;
+    snapshot.departure = displayAirport(origin);
+    snapshot.scheduledDepartureIso = parseAeroDataBoxTime(f.departure.scheduledTime) || snapshot.scheduledDepartureIso;
+    snapshot.actualDepartureIso = parseAeroDataBoxTime(f.departure.actualTime) || snapshot.actualDepartureIso;
+  }
+
+  if (f.arrival?.airport) {
+    const destination = normalizeAeroDataBoxAirport(f.arrival.airport);
+    snapshot.destinationAirport = destination;
+    snapshot.destination = displayAirport(destination);
+    snapshot.scheduledArrivalIso = parseAeroDataBoxTime(f.arrival.scheduledTime) || snapshot.scheduledArrivalIso;
+    snapshot.estimatedArrivalIso = parseAeroDataBoxTime(f.arrival.estimatedTime || f.arrival.actualTime) || snapshot.estimatedArrivalIso;
+  }
+
+  if (f.airline) {
+    snapshot.airline = clean(f.airline.name) || snapshot.airline;
+    snapshot.airlineIcao = clean(f.airline.icao) || snapshot.airlineIcao;
+    snapshot.airlineIata = clean(f.airline.iata) || snapshot.airlineIata;
+  }
+
+  if (f.number) snapshot.marketedFlightNumber = snapshot.marketedFlightNumber || clean(f.number)?.replace(/\s+/g, '');
+  if (f.aircraft?.reg) snapshot.registration = snapshot.registration || clean(f.aircraft.reg);
+
+  if (snapshot.departure || snapshot.destination) {
+    snapshot.confidence.route = Math.max(snapshot.confidence.route, 0.9);
+    snapshot.sources.push('aerodatabox');
+  }
+
+  return snapshot;
 }
 
 async function enrichFromAdsbDb(snapshot) {
@@ -509,9 +621,19 @@ async function enrichRoute(snapshot, historicalFlights) {
   }
   const best = historicalFlights?.flights?.find((f) => f.departureAirport && f.arrivalAirport);
   if (best) {
-    snapshot.historicalRoute = { departure: best.departureAirport, destination: best.arrivalAirport, firstSeenIso: best.firstSeenIso, lastSeenIso: best.lastSeenIso };
-    snapshot.confidence.route = Math.max(snapshot.confidence.route, 0.35);
-    snapshot.sources.push('opensky.flights.aircraft');
+    const ageSeconds = best.firstSeen ? seconds() - best.firstSeen : Infinity;
+    const isCurrentLeg = ageSeconds < 24 * 60 * 60;
+    if (isCurrentLeg && !snapshot.departure) {
+      // Recent enough to be the current flight leg — use as live route (ICAO codes only)
+      snapshot.departure = best.departureAirport;
+      snapshot.destination = best.arrivalAirport;
+      snapshot.confidence.route = Math.max(snapshot.confidence.route, 0.6);
+      snapshot.sources.push('opensky.flights.recent');
+    } else {
+      snapshot.historicalRoute = { departure: best.departureAirport, destination: best.arrivalAirport, firstSeenIso: best.firstSeenIso, lastSeenIso: best.lastSeenIso };
+      snapshot.confidence.route = Math.max(snapshot.confidence.route, 0.35);
+      snapshot.sources.push('opensky.flights.aircraft');
+    }
   }
   return snapshot;
 }
@@ -540,6 +662,7 @@ async function buildSnapshot(raw, options = {}) {
   ]);
   let snapshot = { ...raw, liveTrack: track, historicalFlights: history };
   snapshot = await enrichFromAdsbDb(snapshot);
+  snapshot = await enrichFromAeroDataBox(snapshot);  // overrides ADSBDB route with live data
   snapshot = await enrichAircraftIdentity(snapshot);
   snapshot = await enrichRoute(snapshot, history);
   snapshot.estimatedArrivalIso = snapshot.estimatedArrivalIso || snapshot.eta;
@@ -586,7 +709,7 @@ async function getNearbySnapshots(req) {
 app.get('/api/nearby-aircraft', async (req, res) => {
   try {
     const { snapshots, raw, radiusKm } = await getNearbySnapshots(req);
-    res.json({ aircraft: snapshots, count: raw.length, returned: snapshots.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED } });
+    res.json({ aircraft: snapshots, count: raw.length, returned: snapshots.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
@@ -594,7 +717,7 @@ app.get('/api/closest-plane', async (req, res) => {
   try {
     const { snapshots, raw, radiusKm } = await getNearbySnapshots({ ...req, query: { ...req.query, limit: req.query.limit || 10 } });
     const closest = snapshots[0] || null;
-    res.json({ closest, nearby: raw.slice(0, 10), count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED } });
+    res.json({ closest, nearby: raw.slice(0, 10), count: raw.length, searchedRadiusKm: radiusKm, generatedAt: nowIso(), authenticated: Boolean(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET), providers: { adsbdb: ADSBDB_ENABLED, aerodatabox: AERODATABOX_ENABLED } });
   } catch (error) { res.status(error.status || 500).json({ error: error.message, detail: error.detail || null }); }
 });
 
